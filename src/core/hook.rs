@@ -468,6 +468,155 @@ pub fn bash_snippet_with(config: &Config, binary: &str, hints: &str, paths: &str
         .replace("@PATTERN@", &bash_pattern(config))
 }
 
+/// `text` as one fish word. In fish single quotes a backslash escapes only
+/// `\` and `'`, so bash's `'\''` would leave a stray backslash.
+pub fn fish_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\\', "\\\\").replace('\'', "\\'"))
+}
+
+/// `bash_pattern` as a regex for fish's `string match -r`, which runs in
+/// the shell: the program as a whole word, or after a `/` with
+/// match_program_basename, ignoring ASCII case there as `Config::allows`
+/// does. `*` matches every line; an empty allowlist none.
+pub fn fish_pattern(config: &Config) -> String {
+    let mut alternatives = Vec::new();
+    for program in &config.allowed_programs {
+        if program == "*" {
+            return String::new();
+        }
+        // Every character but a letter or digit is escaped: PCRE takes an
+        // escaped punctuation character literally.
+        let name: String = program
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_string()
+                } else {
+                    format!("\\{c}")
+                }
+            })
+            .collect();
+        if config.match_program_basename && !program.contains('/') {
+            alternatives.push(format!("(?i:(^| |/){name}( |$))"));
+        } else {
+            alternatives.push(format!("(^| ){name}( |$)"));
+        }
+    }
+    if alternatives.is_empty() {
+        "(?!)".into()
+    } else {
+        alternatives.join("|")
+    }
+}
+
+// The fish hook. fish runs `fish_preexec` once per command line, with the
+// line as typed, and `fish_postexec` after it with the line's status, so it
+// needs none of the bash hook's trap and PROMPT_COMMAND handling. It saves
+// once per matching line: there is no per-command throttle, and builtins on
+// the line (`cd x; ssh h`) do not stop the save.
+// A save starts through `sh -c 'set -m; ...'`: an external command started
+// from an event handler joins fish's own process group, and capture would
+// then find the pane's foreground group shared and refuse it.
+// The prompt after a command killed by SIGHUP, SIGKILL or SIGTERM (status
+// 129, 137, 143) does not save: a shutdown kills every pane's program that
+// way, and saving then would record every pane idle.
+const FISH_SNIPPET: &str = r#"set -g __revive_bin @BIN@
+set -g __revive_hints @HINTS@
+set -q __revive_seq[1]; or set -g __revive_seq 0
+# REVIVE_COMMAND and REVIVE_SEQ record what the save was scheduled for; the
+# save itself takes the hint from the hints file.
+function __revive_save
+    REVIVE_SHELL_PID=$fish_pid REVIVE_COMMAND=$argv[2] REVIVE_SEQ=$argv[3] command sh -c 'set -m; d=$1; shift; (sleep "$d"; exec "$@") </dev/null >/dev/null 2>&1 &' sh $argv[1] $__revive_bin --host core@PATHS@ autosave --force
+end
+# The file holds the command number, then the running command's hint if it
+# has one: a deferred save takes the hint from here, so a save that fires
+# after a later command started serves that command.
+function __revive_retire
+    set -g __revive_hinted
+    set -g __revive_seq (math $__revive_seq + 1)
+    test -d $__revive_hints; and printf '%s\n%s' $__revive_seq "$argv[1]" >$__revive_hints/$fish_pid 2>/dev/null
+    return 0
+end
+function __revive_preexec --on-event fish_preexec
+    set -l line (string replace -ra -- '[\'"]' '' $argv[1] | string join ' ')
+    set -l hint
+    if set -q __revive_relaunch_line[1]; and test "$argv[1]" = "$__revive_relaunch_line"
+        # The relaunched line is `cd ... && command ...`; its hint is the
+        # program's own words, which a save can parse.
+        set hint $__revive_relaunch_hint
+        set -e __revive_relaunch_line __revive_relaunch_hint
+    else if string match -rq -- '^ *(fg( |$)|%)' $line
+        # A job brought back: no program word to match or hint, but its
+        # program holds the pane again, so it saves as a start does.
+    else if string match -rq -- @PATTERN@ $line
+        # The line is passed as a hint only when it runs as typed on the
+        # terminal and its first word is no function (an alias or
+        # abbreviation is one). A line with a backslash is left out: the
+        # save reads hints with bash's quoting rules.
+        set -l word (string split -n -f1 ' ' -- $line)
+        if not string match -rq -- '\\\\' $argv[1]
+            and not functions -q -- "$word"
+            and test -t 0; and test -t 1; and test -t 2
+            set hint $argv[1]
+        end
+    else
+        return
+    end
+    set -g __revive_pending 1
+    __revive_retire "$hint"
+    test -n "$hint"; and set -g __revive_hinted 1
+    __revive_save 0.5 "$hint" $__revive_seq
+end
+function __revive_postexec --on-event fish_postexec
+    set -l rc $status
+    test -n "$__revive_hinted"; and __revive_retire
+    test -n "$__revive_pending"; or return
+    set -g __revive_pending
+    switch $rc
+        case 129 137 143
+        case '*'
+            __revive_save 0.5 ""
+    end
+end
+"#;
+
+/// `bash_snippet_with` for fish: `paths` is the save's extra arguments, each
+/// fish-quoted.
+pub fn fish_snippet_with(config: &Config, binary: &str, hints: &str, paths: &str) -> String {
+    FISH_SNIPPET
+        .replace("@PATHS@", paths)
+        .replace("@BIN@", &fish_quote(binary))
+        .replace("@HINTS@", &fish_quote(hints))
+        .replace("@PATTERN@", &fish_quote(&fish_pattern(config)))
+}
+
+/// The relaunched program's argv as the hook's hint: bash-quoted for every
+/// shell, since a save parses hints with bash's rules
+/// (`capture::shell_words`).
+pub fn hint_words(argv: &[String]) -> String {
+    argv.iter()
+        .map(|word| quote(word))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// `bash_relaunch` for fish: the command is typed at the first prompt and
+/// run from there. Run from a prompt handler, it would stay in fish's group
+/// without the terminal; run as a typed line, it leads its own foreground
+/// group, and the hook's `fish_preexec` sees it like any other line. The
+/// leading space of the command keeps it out of history. `words` is the
+/// hook's hint for that line, from `hint_words`: bash-quoted, as the save
+/// reads it, and fish-quoted here only to store it in a variable.
+/// `execute` alone waits for the next key on a terminal fish sends no
+/// queries to (`TERM=dumb`); queued after `repaint` it runs at once.
+pub fn fish_relaunch(command: &str, words: Option<&str>) -> String {
+    format!(
+        "set -g __revive_relaunch_line {}\nset -g __revive_relaunch_hint {}\nfunction __revive_relaunch --on-event fish_prompt\n    functions -e __revive_relaunch\n    commandline -r -- $__revive_relaunch_line\n    commandline -f repaint execute\nend\n",
+        fish_quote(command),
+        fish_quote(words.unwrap_or(command)),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2007,6 +2156,351 @@ sleep 1.8"#,
         );
         let lines = read_lines(&log);
         assert_eq!(lines.len(), 2, "{lines:?}");
+        drop(dir);
+    }
+
+    /// The fish on `PATH`, or `None` to skip: fish is optional, like the
+    /// other shells the tests run.
+    fn fish_path() -> Option<std::path::PathBuf> {
+        let path = std::env::var_os("PATH")?;
+        std::env::split_paths(&path)
+            .map(|dir| dir.join("fish"))
+            .find(|fish| fish.is_file())
+    }
+
+    /// Runs `script` in a fish without config files, with `args` as
+    /// `$argv`; the shell must exit 0 and write nothing to stderr.
+    fn fish(fish: &std::path::Path, script: &str, args: &[&str], env: &[(&str, &str)]) -> String {
+        let output = Command::new(fish)
+            .arg("--no-config")
+            .arg("-c")
+            .arg(script)
+            .args(args)
+            .envs(env.iter().copied())
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert!(stderr.is_empty(), "{stderr}");
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    fn fish_syntax_ok(fish: &std::path::Path, text: &str) -> bool {
+        Command::new(fish)
+            .args(["--no-config", "--no-execute", "-c", text])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    }
+
+    #[test]
+    fn a_relaunch_hint_parses_back_to_the_programs_argv() {
+        let argv: Vec<String> = ["sleep", "it's", "a\\b", "two words", ""]
+            .iter()
+            .map(|s| (*s).into())
+            .collect();
+        assert_eq!(
+            crate::capture::shell_words(&hint_words(&argv)),
+            Some(argv.clone())
+        );
+    }
+
+    #[test]
+    fn fish_quote_round_trips_every_byte_fish_treats_specially() {
+        assert_eq!(fish_quote("plain"), "'plain'");
+        assert_eq!(fish_quote("it's"), "'it\\'s'");
+        assert_eq!(fish_quote("a\\b"), "'a\\\\b'");
+        let Some(fish_bin) = fish_path() else { return };
+        for text in [
+            "",
+            "it's",
+            "a\\b",
+            "c\\\\d",
+            "end\\",
+            "$HOME (x) *?{a,b} ~",
+            "two\nlines",
+        ] {
+            let out = fish(
+                &fish_bin,
+                &format!("printf '%s|' {}", fish_quote(text)),
+                &[],
+                &[],
+            );
+            assert_eq!(out, format!("{text}|"), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn fish_patterns_match_what_the_bash_patterns_match() {
+        assert_eq!(fish_pattern(&config(&[], false)), "(?!)");
+        assert_eq!(fish_pattern(&config(&["*"], false)), "");
+        let Some(fish_bin) = fish_path() else { return };
+        // The same cases as the bash pattern test, run through fish's
+        // `string match -r`, plus a name with regex characters.
+        let cases: &[(&[&str], bool, &str, bool)] = &[
+            (&["ssh"], false, "ssh", true),
+            (&["ssh"], false, "ssh host", true),
+            (&["ssh"], false, "sudo ssh host", true),
+            (&["ssh"], false, "sudo ssh", true),
+            (&["ssh"], false, "sshd", false),
+            (&["ssh"], false, "echo sshd", false),
+            (&["ssh"], false, "/usr/bin/ssh host", false),
+            (&["ssh"], false, "SSH host", false),
+            (&["ssh"], true, "/usr/bin/ssh host", true),
+            (&["vim"], true, "/usr/local/bin/Vim notes", true),
+            (&["vim"], true, "VIM notes", true),
+            (&["vim"], true, "vimdiff a b", false),
+            (&["/usr/bin/ssh"], true, "/usr/bin/ssh host", true),
+            (&["/usr/bin/ssh"], true, "/usr/bin/SSH host", false),
+            (&["g++"], true, "/usr/bin/G++ a.c", true),
+            (&["g++"], false, "gxx a.c", false),
+            (&["a.b"], false, "axb", false),
+            (&["ssh", "top"], false, "top", true),
+            (&["*"], false, "anything at all", true),
+            (&[], false, "ssh", false),
+        ];
+        for (programs, basename, line, matches) in cases {
+            let pattern = fish_pattern(&config(programs, *basename));
+            let out = fish(
+                &fish_bin,
+                &format!(
+                    "string match -rq -- {} $argv[1]; and echo yes; or echo no",
+                    fish_quote(&pattern)
+                ),
+                &[line],
+                &[],
+            );
+            let want = if *matches { "yes" } else { "no" };
+            assert_eq!(
+                out.trim(),
+                want,
+                "{programs:?} {basename} {line:?}: {pattern}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_fish_snippet_and_relaunch_parse() {
+        let Some(fish_bin) = fish_path() else { return };
+        for programs in [&["ssh"][..], &["*"], &[]] {
+            let snippet = fish_snippet_with(
+                &config(programs, true),
+                "/opt/it's/herdr-revive",
+                "/tmp/h\\ints",
+                " --state-dir '/x'",
+            );
+            assert!(fish_syntax_ok(&fish_bin, &snippet), "{snippet}");
+        }
+        let relaunch = fish_relaunch(
+            " cd -- '/tmp' && command 'sleep' '600'",
+            Some("'sleep' '600'"),
+        );
+        assert!(fish_syntax_ok(&fish_bin, &relaunch), "{relaunch}");
+    }
+
+    /// Runs `script` after the fish hook for `programs`, with a stub binary
+    /// that logs each save; returns fish's pid and the log once `count`
+    /// lines are in.
+    fn fish_saves(programs: &[&str], script: &str, count: usize) -> Option<(String, Vec<String>)> {
+        let fish_bin = fish_path()?;
+        let (dir, bin, log) = stub_logging("\"${REVIVE_SHELL_PID-unset} ${REVIVE_SEQ-unset} $*\"");
+        let snippet = fish_snippet_with(&config(programs, false), &bin, HINTS, "");
+        let pid = fish(
+            &fish_bin,
+            &format!("echo $fish_pid\n{snippet}\n{script}"),
+            &[],
+            &[("REVIVE_STUB_LOG", log.to_str().unwrap())],
+        );
+        let lines = wait_lines(&log, count);
+        // Nothing more arrives: every save the script made is in.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(read_lines(&log), lines);
+        drop(dir);
+        Some((pid.trim().to_string(), lines))
+    }
+
+    #[test]
+    fn the_fish_hook_saves_at_an_allowlisted_start_and_after_it() {
+        let Some((pid, lines)) = fish_saves(
+            &["ssh"],
+            r#"emit fish_preexec 'cat ssh.log'
+emit fish_postexec 'cat ssh.log'
+emit fish_preexec "command 'ssh' 'host'"
+true
+emit fish_postexec "command 'ssh' 'host'"
+sleep 1"#,
+            2,
+        ) else {
+            return;
+        };
+        let mut lines = lines;
+        lines.sort();
+        assert_eq!(
+            lines,
+            vec![
+                format!("{pid}  --host core autosave --force"),
+                format!("{pid} 1 --host core autosave --force"),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_fish_prompt_after_a_command_killed_by_hup_kill_or_term_does_not_save() {
+        for code in ["129", "137", "143"] {
+            let Some((_, lines)) = fish_saves(
+                &["ssh"],
+                &format!(
+                    "emit fish_preexec 'ssh host'\nsh -c 'exit {code}'\nemit fish_postexec 'ssh host'\nsleep 1"
+                ),
+                1,
+            ) else {
+                return;
+            };
+            assert_eq!(lines.len(), 1, "{code}: {lines:?}");
+        }
+    }
+
+    #[test]
+    fn a_fish_job_brought_back_with_fg_saves() {
+        let Some((_, lines)) = fish_saves(&["ssh"], "emit fish_preexec 'fg %1'\nsleep 1", 1) else {
+            return;
+        };
+        assert_eq!(lines.len(), 1, "{lines:?}");
+    }
+
+    #[test]
+    fn a_fish_save_runs_in_its_own_process_group() {
+        let Some(fish_bin) = fish_path() else { return };
+        let (dir, bin, log) = stub_logging(
+            "\"$(ps -o pgid= -p $$ | tr -d ' ') $(ps -o pgid= -p $REVIVE_SHELL_PID | tr -d ' ')\"",
+        );
+        let snippet = fish_snippet_with(&config(&["ssh"], false), &bin, HINTS, "");
+        fish(
+            &fish_bin,
+            &format!("{snippet}\nemit fish_preexec 'ssh host'\nsleep 1"),
+            &[],
+            &[("REVIVE_STUB_LOG", log.to_str().unwrap())],
+        );
+        let lines = wait_lines(&log, 1);
+        let groups: Vec<&str> = lines[0].split(' ').collect();
+        assert_eq!(groups.len(), 2, "{lines:?}");
+        assert_ne!(groups[0], groups[1], "{lines:?}");
+        drop(dir);
+    }
+
+    /// `fish` with its three streams on a pseudo-terminal, as in a pane: the
+    /// hook passes a hint only when they are a terminal.
+    fn fish_tty(fish: &std::path::Path, script: &str, env: &[(&str, &str)]) {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let file = dir.path().join("script.fish");
+        std::fs::write(&file, script).unwrap();
+        let mut command = Command::new("script");
+        if cfg!(target_os = "macos") {
+            command
+                .args(["-q", "/dev/null"])
+                .arg(fish)
+                .arg("--no-config")
+                .arg(&file);
+        } else {
+            command.args([
+                "-qec",
+                &format!("{} --no-config {}", fish.display(), file.display()),
+                "/dev/null",
+            ]);
+        }
+        let status = command
+            .envs(env.iter().copied())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    #[test]
+    fn a_fish_hint_is_current_while_its_command_runs_and_retired_after() {
+        let Some(fish_bin) = fish_path() else { return };
+        let state = tempfile::tempdir_in("/tmp").unwrap();
+        let hints = hints_dir(state.path());
+        std::fs::create_dir(&hints).unwrap();
+        let out = state.path().join("out");
+        let (dir, bin, log) = stub_logging("\"${REVIVE_COMMAND-unset}|${REVIVE_SEQ-unset}\"");
+        let ssh = program("ssh");
+        let snippet = fish_snippet_with(
+            &config(&["ssh", "top"], false),
+            &bin,
+            hints.to_str().unwrap(),
+            "",
+        );
+        fish_tty(
+            &fish_bin,
+            &format!(
+                "{snippet}\necho $fish_pid >{out}\nemit fish_preexec 'ssh host -p 22'\ncat {hints}/$fish_pid >>{out}; echo >>{out}\nemit fish_postexec 'ssh host -p 22'\ncat {hints}/$fish_pid >>{out}\nfunction top; end\nemit fish_preexec 'top'\nemit fish_preexec 'ssh a\\\\ b'\nsleep 1",
+                out = out.display(),
+                hints = hints.display()
+            ),
+            &[
+                ("REVIVE_STUB_LOG", log.to_str().unwrap()),
+                ("PATH", &path_with(&ssh)),
+            ],
+        );
+        let text = std::fs::read_to_string(&out).unwrap();
+        let mut lines = text.lines();
+        let pid = lines.next().unwrap().to_string();
+        assert_eq!(
+            lines.collect::<Vec<_>>(),
+            vec!["1", "ssh host -p 22", "2"],
+            "{text}"
+        );
+        // A function and a line with a backslash get no hint.
+        let mut saves = wait_lines(&log, 4);
+        saves.sort();
+        assert_eq!(
+            saves,
+            vec!["ssh host -p 22|1", "|", "|3", "|4"],
+            "{saves:?}"
+        );
+        assert_eq!(
+            latest(state.path(), &pid),
+            Some(("4".into(), String::new()))
+        );
+        drop(dir);
+    }
+
+    #[test]
+    fn a_fish_relaunch_types_its_line_once_and_the_hook_hints_the_programs_words() {
+        let Some(fish_bin) = fish_path() else { return };
+        let state = tempfile::tempdir_in("/tmp").unwrap();
+        let hints = hints_dir(state.path());
+        std::fs::create_dir(&hints).unwrap();
+        let (dir, bin, log) = stub_logging("\"${REVIVE_COMMAND-unset}\"");
+        let snippet =
+            fish_snippet_with(&config(&["it's"], false), &bin, hints.to_str().unwrap(), "");
+        // As init builds them: the line fish-quoted, the hint bash-quoted.
+        let argv = ["it's".to_string(), "a b\\c".to_string()];
+        let line = crate::platform::shell_command("fish", "/tmp", &argv).unwrap();
+        let words = hint_words(&argv);
+        let relaunch = fish_relaunch(&line, Some(&words));
+        // `commandline` needs a reader: a stand-in records what it was given
+        // and runs the line's preexec as the reader would.
+        let out = fish(
+            &fish_bin,
+            &format!(
+                "function commandline\n    printf '%s|' $argv; echo\n    contains -- -r $argv; and set -g typed $argv[-1]\nend\n{relaunch}{snippet}\nemit fish_prompt\nemit fish_prompt\nemit fish_preexec $typed\ncat {hints}/$fish_pid; echo\nset -q __revive_relaunch_line; or echo cleared\nsleep 1",
+                hints = hints.display()
+            ),
+            &[],
+            &[("REVIVE_STUB_LOG", log.to_str().unwrap())],
+        );
+        assert_eq!(
+            out,
+            format!("-r|--|{line}|\n-f|repaint|execute|\n1\n{words}\ncleared\n"),
+            "{out}"
+        );
+        assert_eq!(wait_lines(&log, 1), vec![words]);
         drop(dir);
     }
 }
