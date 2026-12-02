@@ -450,14 +450,22 @@ status=$?
 printf '%s\n__status=%s\n' "$out" "$status" >"$REVIVE_OUT"
 "#;
 
+/// `INIT_SCRIPT` for fish, with the argv as `$argv`: init runs as fish's own
+/// child, as from `herdr-revive ... | source`.
+const FISH_INIT_SCRIPT: &str = r#"read -l line
+command $argv >$REVIVE_OUT.text 2>$REVIVE_ERR
+set -l rc $status
+printf '%s\n__status=%s\n' "$(cat $REVIVE_OUT.text)" $rc >$REVIVE_OUT
+"#;
+
 /// Runs `keeper` with only `env` and the fixture's variables; it prints the
-/// pid of the bash running `INIT_SCRIPT` on its first stdout line. Every wait
-/// is bounded by `INIT_WAIT`. Returns whether init exited 0, init's stdout and
-/// init's stderr.
+/// pid of the shell running `INIT_SCRIPT` (`FISH_INIT_SCRIPT` for `fish`) on
+/// its first stdout line. Every wait is bounded by `INIT_WAIT`. Returns
+/// whether init exited 0, init's stdout and init's stderr.
 fn run_init(
     dirs: &Dirs,
     core: &FakeCore,
-    mut keeper: Command,
+    (mut keeper, shell): (Command, &str),
     env: &[(&str, &str)],
 ) -> (bool, String, String) {
     use std::io::{BufRead, Write};
@@ -465,7 +473,12 @@ fn run_init(
     let err = dirs.root.path().join("init.err");
     let _ = std::fs::remove_file(&out);
     let script = dirs.root.path().join("init.sh");
-    std::fs::write(&script, INIT_SCRIPT).unwrap();
+    let text = if shell == "fish" {
+        FISH_INIT_SCRIPT
+    } else {
+        INIT_SCRIPT
+    };
+    std::fs::write(&script, text).unwrap();
     keeper
         .env_clear()
         .env("PATH", std::env::var("PATH").unwrap_or_default())
@@ -482,7 +495,7 @@ fn run_init(
         .arg(dirs.state())
         .arg("--socket")
         .arg(&core.socket)
-        .args(["init", "bash"])
+        .args(["init", shell])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped());
     let mut keeper = Keeper(keeper.spawn().unwrap());
@@ -533,13 +546,23 @@ fn run_init(
 fn init_from_bash(dirs: &Dirs, core: &FakeCore, env: &[(&str, &str)]) -> (bool, String, String) {
     let mut keeper = Command::new("bash");
     keeper.args(["-c", r#"echo $$; . "$0""#]);
-    run_init(dirs, core, keeper, env)
+    run_init(dirs, core, (keeper, "bash"), env)
 }
 
 /// `init bash` from a bash that leads a pty session, as a pane's shell does,
 /// so a candidate relaunch passes the foreground checks. The bash runs the
 /// script as a file: init refuses a shell started with `-c`.
 fn init_on_pty(dirs: &Dirs, core: &FakeCore, env: &[(&str, &str)]) -> (bool, String, String) {
+    init_on_pty_in(dirs, core, "bash", env)
+}
+
+/// `init_on_pty` with `shell` (`bash` or `fish`) running the init script.
+fn init_on_pty_in(
+    dirs: &Dirs,
+    core: &FakeCore,
+    shell: &str,
+    env: &[(&str, &str)],
+) -> (bool, String, String) {
     let mut keeper = Command::new("python3");
     keeper.args([
         "-I",
@@ -547,7 +570,7 @@ fn init_on_pty(dirs: &Dirs, core: &FakeCore, env: &[(&str, &str)]) -> (bool, Str
         r#"import os, pty, sys
 pid, fd = pty.fork()
 if pid == 0:
-    os.execvp("bash", ["bash", *sys.argv[1:]])
+    os.execvp(sys.argv[1], sys.argv[1:])
 print(pid, flush=True)
 sys.stdin.readline()
 os.write(fd, b"\n")
@@ -559,10 +582,126 @@ while True:
         break
 sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
 "#,
+        shell,
     ]);
     let mut env = env.to_vec();
     env.push(("REVIVE_DEBUG", "1"));
-    run_init(dirs, core, keeper, &env)
+    run_init(dirs, core, (keeper, shell), &env)
+}
+
+/// Whether fish is on `PATH`: the fish tests are skipped without it.
+fn has_fish() -> bool {
+    Command::new("fish")
+        .arg("--version")
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
+#[test]
+fn init_fish_prints_the_fish_hook_for_the_panes_own_shell() {
+    if !has_fish() {
+        return;
+    }
+    let core = FakeCore::start(vec![]);
+    let dirs = Dirs::new();
+    dirs.write_config("auto_save = true\nallowed_programs = [\"ssh\"]\n");
+    let mut keeper = Command::new("fish");
+    keeper.args(["-c", "echo $fish_pid; source $argv"]);
+    let (ok, stdout, stderr) = run_init(&dirs, &core, (keeper, "fish"), &[("REVIVE_DEBUG", "1")]);
+    assert!(ok, "{stderr}");
+    assert_eq!(stderr, "");
+    assert!(
+        stdout.contains("function __revive_preexec --on-event fish_preexec"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("PROMPT_COMMAND"), "{stdout}");
+    // The hook's saves use the paths this init was given.
+    assert!(
+        stdout.contains(&format!(
+            " --host core --config-dir '{}' --state-dir '{}' --socket '{}' autosave --force",
+            dirs.config().display(),
+            dirs.state().display(),
+            core.socket.display()
+        )),
+        "{stdout}"
+    );
+    let syntax = Command::new("fish")
+        .args(["--no-config", "--no-execute", "-c"])
+        .arg(&stdout)
+        .output()
+        .unwrap();
+    assert!(syntax.status.success(), "{syntax:?}");
+}
+
+#[test]
+fn init_fish_hints_the_relaunch_with_the_words_a_save_parses() {
+    if !has_fish() {
+        return;
+    }
+    let core = FakeCore::start(vec![]);
+    let dirs = Dirs::new();
+    dirs.write_config(
+        "auto_save = true\nauto_restore = true\nsettle_ms = 0\nallowed_programs = [\"sleep\"]\n",
+    );
+    dirs.seed(&core.socket, &["sleep", "it's", "a\\b"]);
+    let (ok, stdout, stderr) = init_on_pty_in(&dirs, &core, "fish", &[("TERM", "dumb")]);
+    assert!(ok, "{stderr}");
+    // The save reads the hint with bash's rules (capture::shell_words), so
+    // the hint is bash-quoted whatever the shell; fish only stores it.
+    let hint = Command::new("fish")
+        .args(["--no-config", "-c"])
+        .arg(format!(
+            "{}\nprintf '%s' $__revive_relaunch_hint",
+            stdout.lines().take(2).collect::<Vec<_>>().join("\n")
+        ))
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(hint.stdout).unwrap(),
+        "'sleep' 'it'\\''s' 'a\\b'",
+        "{stdout}"
+    );
+}
+
+#[test]
+fn init_fish_types_the_relaunch_at_the_first_prompt() {
+    if !has_fish() {
+        return;
+    }
+    let core = FakeCore::start(vec![]);
+    let dirs = Dirs::new();
+    dirs.write_config(
+        "auto_save = true\nauto_restore = true\nsettle_ms = 0\nallowed_programs = [\"sleep\"]\n",
+    );
+    dirs.seed(&core.socket, &["sleep", "600"]);
+    // fish 4 asks the terminal for its attributes unless TERM is dumb, and
+    // `read` on a pty would wait for the answer.
+    let (ok, stdout, stderr) = init_on_pty_in(&dirs, &core, "fish", &[("TERM", "dumb")]);
+    assert!(ok, "{stderr}");
+    assert_eq!(stderr, "");
+    let (relaunch, hook) = stdout.split_once("set -g __revive_bin ").unwrap();
+    assert!(hook.contains("__revive_preexec"), "{stdout}");
+    assert_eq!(
+        relaunch,
+        concat!(
+            "set -g __revive_relaunch_line ' cd -- \\'/tmp\\' && command \\'sleep\\' \\'600\\''\n",
+            "set -g __revive_relaunch_hint '\\'sleep\\' \\'600\\''\n",
+            "function __revive_relaunch --on-event fish_prompt\n",
+            "    functions -e __revive_relaunch\n",
+            "    commandline -r -- $__revive_relaunch_line\n",
+            "    commandline -f repaint execute\n",
+            "end\n",
+        ),
+        "{stdout}"
+    );
+    let syntax = Command::new("fish")
+        .args(["--no-config", "--no-execute", "-c"])
+        .arg(&stdout)
+        .output()
+        .unwrap();
+    assert!(syntax.status.success(), "{syntax:?}");
+    assert!(core.sent.lock().unwrap().is_empty());
+    assert_eq!(dirs.store(&core.socket).list("boots").unwrap().len(), 1);
 }
 
 #[test]

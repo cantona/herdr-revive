@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::model::{ProcessInfo, validate_argv, validate_text};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -114,7 +114,14 @@ pub fn idle_shell(info: &ProcessInfo) -> Result<Option<String>> {
     if has_children(&shell)? {
         return Ok(None);
     }
-    Ok(Some(interactive_shell_name(&shell)?))
+    // Restore and layout still type only into bash, dash and zsh; fish is
+    // encoded for init's relaunch alone.
+    let name = interactive_shell_name(&shell)?;
+    ensure!(
+        name != "fish",
+        "unsupported shell; only bash, dash and zsh are encoded"
+    );
+    Ok(Some(name))
 }
 
 fn interactive_shell_name(shell: &Process) -> Result<String> {
@@ -125,14 +132,14 @@ fn interactive_shell_name(shell: &Process) -> Result<String> {
         .and_then(|s| s.to_str())
         .context("shell executable unavailable")?;
     ensure!(
-        matches!(name, "bash" | "dash" | "zsh"),
-        "unsupported shell; only bash, dash and zsh are encoded"
+        matches!(name, "bash" | "dash" | "zsh" | "fish"),
+        "unsupported shell; only bash, dash, zsh and fish are encoded"
     );
     let arg0 = Path::new(argv[0].trim_start_matches('-'))
         .file_name()
         .and_then(|s| s.to_str());
     ensure!(
-        matches!(arg0, Some("bash" | "dash" | "sh" | "zsh")),
+        matches!(arg0, Some("bash" | "dash" | "sh" | "zsh" | "fish")),
         "shell argv does not identify a supported shell"
     );
     ensure!(
@@ -182,15 +189,17 @@ pub fn existing_folder(cwd: &str) -> Option<&str> {
     is_dir(path).then_some(path)
 }
 
+/// The line that runs `argv` in `cwd` when typed into `shell`. fish (3.0 or
+/// newer, for `&&`) takes the same line with its own quoting.
 pub fn shell_command(shell: &str, cwd: &str, argv: &[String]) -> Result<String> {
-    ensure!(
-        matches!(shell, "bash" | "dash" | "zsh"),
-        "unsupported shell encoder"
-    );
+    let quote: fn(&str) -> String = match shell {
+        "bash" | "dash" | "zsh" => crate::core::hook::quote,
+        "fish" => crate::core::hook::fish_quote,
+        _ => bail!("unsupported shell encoder"),
+    };
     validate_argv(argv)?;
     validate_text(cwd)?;
     ensure!(Path::new(cwd).is_absolute(), "cwd must be absolute");
-    let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
     Ok(format!(
         " cd -- {} && command {}",
         quote(cwd),

@@ -238,6 +238,37 @@ impl HostKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum InitShell {
     Bash,
+    Fish,
+}
+
+impl InitShell {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Bash => "bash",
+            Self::Fish => "fish",
+        }
+    }
+
+    fn quote(self, text: &str) -> String {
+        match self {
+            Self::Bash => crate::core::hook::quote(text),
+            Self::Fish => crate::core::hook::fish_quote(text),
+        }
+    }
+
+    fn snippet(self, config: &Config, binary: &str, hints: &str, paths: &str) -> String {
+        match self {
+            Self::Bash => crate::core::hook::bash_snippet_with(config, binary, hints, paths),
+            Self::Fish => crate::core::hook::fish_snippet_with(config, binary, hints, paths),
+        }
+    }
+
+    fn relaunch(self, command: &str, words: Option<&str>) -> String {
+        match self {
+            Self::Bash => crate::core::hook::bash_relaunch(command, words),
+            Self::Fish => crate::core::hook::fish_relaunch(command, words),
+        }
+    }
 }
 
 pub enum HostImpl {
@@ -435,7 +466,6 @@ fn init_inner(cli: &Cli, shell: InitShell) -> Result<String> {
         kind == HostKind::Core,
         "init is only for the herdr-core host"
     );
-    let InitShell::Bash = shell;
     let terminal = std::env::var("HC_TERMINAL_ID").context("HC_TERMINAL_ID is not set")?;
     validate_id(&terminal)?;
     let config_dir = config_dir_for(kind, cli.config_dir.clone())?;
@@ -461,10 +491,10 @@ fn init_inner(cli: &Cli, shell: InitShell) -> Result<String> {
             if let Some(value) = value {
                 let value = std::path::absolute(value)?;
                 let value = value.to_str().context("non-UTF-8 path")?;
-                paths.push_str(&format!(" {flag} {}", crate::core::hook::quote(value)));
+                paths.push_str(&format!(" {flag} {}", shell.quote(value)));
             }
         }
-        crate::core::hook::bash_snippet_with(&config, binary, hints, &paths)
+        shell.snippet(&config, binary, hints, &paths)
     } else {
         String::new()
     };
@@ -507,7 +537,7 @@ fn init_inner(cli: &Cli, shell: InitShell) -> Result<String> {
         socket,
         config_dir,
     };
-    match init_relaunch(core, &record, &paths, &config, parent, reloaded) {
+    match init_relaunch(core, &record, &paths, &config, (parent, shell), reloaded) {
         Ok(Relaunch::Command(text)) => Ok(text + &hook),
         Ok(Relaunch::Notice(text)) => Ok(hook + text),
         Ok(Relaunch::Nothing) => Ok(hook),
@@ -541,12 +571,14 @@ const LOCK_NOTICE: &str = "printf '\\033[2mherdr-revive: automatic relaunch skip
 
 const RECOVERY_NOTICE: &str = "printf '\\033[2mherdr-revive: automatic relaunch skipped: recovery evidence is pending (herdr-revive --host core recovery inspect, then herdr-revive --host core recovery acknowledge ID)\\033[0m\\n' >&2\n";
 
+/// `parent` is the shell evaluating init's output and the shell it was
+/// asked for.
 fn init_relaunch(
     core: CoreHost,
     record: &Value,
     paths: &InitPaths,
     config: &Config,
-    parent: u32,
+    parent: (u32, InitShell),
     reloaded: bool,
 ) -> Result<Relaunch> {
     let Some(pane) = crate::core::host::live_pane(record)? else {
@@ -610,18 +642,12 @@ fn init_relaunch(
         .iter()
         .find(|pane| pane.pane_id == planned.entry.pane_id)
         .and_then(|pane| match &pane.command {
-            Some(CommandSpec::Program { argv }) => Some(
-                argv.iter()
-                    .map(|word| format!("'{}'", word.replace('\'', "'\\''")))
-                    .collect::<Vec<_>>()
-                    .join(" "),
-            ),
+            Some(CommandSpec::Program { argv }) => Some(crate::core::hook::hint_words(argv)),
             _ => None,
         });
-    Ok(Relaunch::Command(crate::core::hook::bash_relaunch(
-        &emitted.join("\n"),
-        words.as_deref(),
-    )))
+    Ok(Relaunch::Command(
+        parent.1.relaunch(&emitted.join("\n"), words.as_deref()),
+    ))
 }
 
 /// Notes that `shell` ran `init`, and says whether it had already: a shell
@@ -711,8 +737,9 @@ fn relaunch_pane(
     socket: &Path,
     config_dir: &Path,
     planned: &PlannedPane,
-    parent: u32,
+    parent: (u32, InitShell),
 ) -> Result<Option<Outcome>> {
+    let (parent, requested) = parent;
     let PlannedPane {
         generation,
         saved,
@@ -777,7 +804,11 @@ fn relaunch_pane(
                 ));
                 return Ok(None);
             };
-            ensure!(shell == "bash", "init bash was evaluated by another shell");
+            ensure!(
+                shell == requested.name(),
+                "init {} was evaluated by another shell",
+                requested.name()
+            );
             Ok(Some(platform::shell_command(&shell, &saved.cwd, &argv)?))
         },
     )
