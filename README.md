@@ -41,7 +41,7 @@ IDs. With Revive, they are already running again.
   ([benchmarks](#benchmarks)). In the desktop app, the relaunch runs before
   the pane's first prompt, and Revive's part of it takes about **10 ms**.
 - **No daemon.** In the TUI, Herdr's own events start each save. In the
-  desktop app, a small bash hook saves as programs start and end. Nothing
+  desktop app, a small bash or fish hook saves as programs start and end. Nothing
   sits in the background.
 - **You stay in control.** Only programs you allowlist ever run. You can
   preview a restore before it happens and pick an older snapshot. In the TUI
@@ -167,7 +167,8 @@ scripts/bench-chart.py assets/bench.svg docs/benchmarks/linux-matched-2026-09-18
   connections and unsaved editor buffers are not saved.
 - **Only allowlisted programs run.** The allowlist decides what may start
   again; it is not a sandbox.
-- **The desktop app hook is bash only.**
+- **The desktop app hook is bash and fish only,** and `install` sets up
+  bash only; fish takes [a few lines by hand](docs/GUIDE.md#fish).
 - **Existing panes are judged idle by their process tree,** which cannot
   prove the prompt is empty. Read the
   [safety limits](docs/GUIDE.md#recovery-and-safety-limits) before you turn on
