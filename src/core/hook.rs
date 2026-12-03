@@ -512,8 +512,8 @@ pub fn fish_pattern(config: &Config) -> String {
 // The fish hook. fish runs `fish_preexec` once per command line, with the
 // line as typed, and `fish_postexec` after it with the line's status, so it
 // needs none of the bash hook's trap and PROMPT_COMMAND handling. A matching
-// line saves when it starts and after it ends, unless all its commands are
-// builtins. There is no limit per second as in bash: fish has no clock it
+// line saves when it starts, unless all its commands are builtins, and once
+// more after it ends. There is no limit per second as in bash: fish has no clock it
 // can read without a fork, and a fork per line costs more than it saves.
 // A save starts through `sh -c 'set -m; ...'`: an external command started
 // from an event handler joins fish's own process group, and capture would
@@ -540,13 +540,14 @@ function __revive_retire
     return 0
 end
 # Whether a part of a line starts a program: its first word, past the
-# keywords that run the word after them (`and`, `not`, `command`...), is no
-# builtin. A line of builtins (`cd x`, `set x 1`) starts none, so it saves
-# nothing, as in bash; `builtin` and `string` run in fish, without a fork.
+# keywords that run the word after them (`and`, `not`, `!`, `eval`,
+# `command`...), is no builtin. A line of builtins (`cd x`, `set x 1`)
+# starts none, so it takes no start save; the prompt after it still saves,
+# as in bash. `builtin` and `string` run in fish, without a fork.
 function __revive_runs_program
     for part in $argv
         set -l words (string split -n ' ' -- $part)
-        while set -q words[1]; and contains -- $words[1] and or not begin command exec time builtin if while else
+        while set -q words[1]; and contains -- $words[1] and or not ! eval begin command exec time builtin if while else
             set -e words[1]
         end
         set -q words[1]; or continue
@@ -569,7 +570,12 @@ function __revive_preexec --on-event fish_preexec
     else if string match -rq -- '^ *(fg( |$)|%)' $line
         # A job brought back: no program word to match or hint, but its
         # program holds the pane again, so it saves as a start does.
-    else if string match -rq -- @PATTERN@ $line; and __revive_runs_program $parts
+    else if string match -rq -- @PATTERN@ $line
+        if not __revive_runs_program $parts
+            # Only builtins: nothing for a start save to see.
+            set -g __revive_pending 1
+            return
+        end
         # The line is passed as a hint only when it runs as typed on the
         # terminal and its first word is no function (an alias is one; fish
         # expands an abbreviation before this event, so the line holds what
@@ -2397,9 +2403,11 @@ sleep 1"#,
     }
 
     #[test]
-    fn a_fish_line_of_builtins_saves_nothing_even_when_everything_is_allowed() {
-        // Builtins and keywords start no program; a line saves only when one
-        // of its commands (after `and`, `not`, `command`...) is no builtin.
+    fn a_fish_line_of_builtins_skips_only_its_start_save() {
+        // Builtins and keywords start no program: such a line takes no start
+        // save, but the prompt after it still saves, as in bash. A line with
+        // a program (after `and`, `not`, `!`, `eval`, `command`...) saves at
+        // both. A start save carries its command number; a prompt save none.
         let script = [
             "cd /tmp",
             "echo hi; set x 1",
@@ -2407,6 +2415,8 @@ sleep 1"#,
             "if test -d /tmp; echo y; end",
             "cd x;ssh h",
             "not command ls",
+            "! ssh h",
+            "eval ssh h",
         ]
         .iter()
         .map(|line| {
@@ -2414,10 +2424,12 @@ sleep 1"#,
             format!("emit fish_preexec {line}\nemit fish_postexec {line}\n")
         })
         .collect::<String>();
-        let Some((_, lines)) = fish_saves(&["*"], &format!("{script}sleep 1"), 4) else {
+        let Some((pid, lines)) = fish_saves(&["*"], &format!("{script}sleep 1"), 12) else {
             return;
         };
-        assert_eq!(lines.len(), 4, "{lines:?}");
+        let prompt = format!("{pid}  --host core autosave --force");
+        let (prompts, starts): (Vec<_>, Vec<_>) = lines.iter().partition(|line| **line == prompt);
+        assert_eq!((starts.len(), prompts.len()), (4, 8), "{lines:?}");
     }
 
     #[test]

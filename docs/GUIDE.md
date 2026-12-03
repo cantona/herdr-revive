@@ -468,8 +468,9 @@ differences:
   (`cd x;ssh h` and `vim&` save, as with bash-preexec). A matching line
   saves when it starts and once more after it ends, with the same shutdown
   guard (exit status 129, 137 or 143). A line whose commands are all
-  builtins (`cd x`, `set x 1`) saves nothing, even with `"*"`. There is no
-  limit per second, as fish has no clock it can read without a fork.
+  builtins (`cd x`, `set x 1`) takes no start save, even with `"*"`; the
+  prompt after it still saves, as in bash. There is no limit per second, as
+  fish has no clock it can read without a fork.
 - A line gets a command hint only when it has no backslash and its first
   word is not a function (an alias is a function). fish expands an
   abbreviation before the hook sees the line, so the hint is what the
