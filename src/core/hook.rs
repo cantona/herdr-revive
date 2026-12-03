@@ -511,9 +511,10 @@ pub fn fish_pattern(config: &Config) -> String {
 
 // The fish hook. fish runs `fish_preexec` once per command line, with the
 // line as typed, and `fish_postexec` after it with the line's status, so it
-// needs none of the bash hook's trap and PROMPT_COMMAND handling. It saves
-// once per matching line: there is no per-command throttle, and builtins on
-// the line (`cd x; ssh h`) do not stop the save.
+// needs none of the bash hook's trap and PROMPT_COMMAND handling. A matching
+// line saves when it starts and after it ends, unless all its commands are
+// builtins. There is no limit per second as in bash: fish has no clock it
+// can read without a fork, and a fork per line costs more than it saves.
 // A save starts through `sh -c 'set -m; ...'`: an external command started
 // from an event handler joins fish's own process group, and capture would
 // then find the pane's foreground group shared and refuse it. That `sh`
@@ -538,10 +539,27 @@ function __revive_retire
     test -d $__revive_hints; and printf '%s\n%s' $__revive_seq "$argv[1]" >$__revive_hints/$fish_pid 2>/dev/null
     return 0
 end
+# Whether a part of a line starts a program: its first word, past the
+# keywords that run the word after them (`and`, `not`, `command`...), is no
+# builtin. A line of builtins (`cd x`, `set x 1`) starts none, so it saves
+# nothing, as in bash; `builtin` and `string` run in fish, without a fork.
+function __revive_runs_program
+    for part in $argv
+        set -l words (string split -n ' ' -- $part)
+        while set -q words[1]; and contains -- $words[1] and or not begin command exec time builtin if while else
+            set -e words[1]
+        end
+        set -q words[1]; or continue
+        builtin -q -- $words[1]; or return 0
+    end
+    return 1
+end
 function __revive_preexec --on-event fish_preexec
-    # Quotes go, and `;`, `&` and `|` part words as spaces do, so
+    # Quotes go, and the line is cut at `;`, `&`, `|` and newlines into the
+    # parts that run on their own; matched with spaces between them, so
     # `cd x;ssh h` and `vim&` name their program as a word.
-    set -l line (string replace -ra -- '[\'"]' '' $argv[1] | string replace -ra -- '[;&|]' ' ' | string join ' ')
+    set -l parts (string replace -ra -- '[\'"]' '' $argv[1] | string replace -ra -- '[;&|]' \n)
+    set -l line (string join ' ' -- $parts)
     set -l hint
     if set -q __revive_relaunch_line[1]; and test "$argv[1]" = "$__revive_relaunch_line"
         # The relaunched line is `cd ... && command ...`; its hint is the
@@ -551,7 +569,7 @@ function __revive_preexec --on-event fish_preexec
     else if string match -rq -- '^ *(fg( |$)|%)' $line
         # A job brought back: no program word to match or hint, but its
         # program holds the pane again, so it saves as a start does.
-    else if string match -rq -- @PATTERN@ $line
+    else if string match -rq -- @PATTERN@ $line; and __revive_runs_program $parts
         # The line is passed as a hint only when it runs as typed on the
         # terminal and its first word is no function (an alias or
         # abbreviation is one). A line with a backslash is left out: the
@@ -2372,6 +2390,30 @@ sleep 1"#,
             "emit fish_preexec 'cd x;ssh h'\nemit fish_preexec 'vim&'\nemit fish_preexec 'true&&ssh h'\nemit fish_preexec 'ls|ssh h'\nemit fish_preexec 'echo sshd;xssh'\nsleep 1",
             4,
         ) else {
+            return;
+        };
+        assert_eq!(lines.len(), 4, "{lines:?}");
+    }
+
+    #[test]
+    fn a_fish_line_of_builtins_saves_nothing_even_when_everything_is_allowed() {
+        // Builtins and keywords start no program; a line saves only when one
+        // of its commands (after `and`, `not`, `command`...) is no builtin.
+        let script = [
+            "cd /tmp",
+            "echo hi; set x 1",
+            "true && false|string upper",
+            "if test -d /tmp; echo y; end",
+            "cd x;ssh h",
+            "not command ls",
+        ]
+        .iter()
+        .map(|line| {
+            let line = fish_quote(line);
+            format!("emit fish_preexec {line}\nemit fish_postexec {line}\n")
+        })
+        .collect::<String>();
+        let Some((_, lines)) = fish_saves(&["*"], &format!("{script}sleep 1"), 4) else {
             return;
         };
         assert_eq!(lines.len(), 4, "{lines:?}");
