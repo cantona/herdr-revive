@@ -114,17 +114,13 @@ pub fn idle_shell(info: &ProcessInfo) -> Result<Option<String>> {
     if has_children(&shell)? {
         return Ok(None);
     }
-    // Restore and layout still type only into bash, dash and zsh; fish is
-    // encoded for init's relaunch alone.
-    let name = interactive_shell_name(&shell)?;
-    ensure!(
-        name != "fish",
-        "unsupported shell; only bash, dash and zsh are encoded"
-    );
-    Ok(Some(name))
+    Ok(Some(interactive_shell_name(&shell, false)?))
 }
 
-fn interactive_shell_name(shell: &Process) -> Result<String> {
+/// The name of the interactive shell `shell` runs. Restore and layout type
+/// into bash, dash and zsh; `fish` is accepted only for init's relaunch,
+/// which fish types itself.
+fn interactive_shell_name(shell: &Process, fish: bool) -> Result<String> {
     let (argv, _) = argv_and_cwd(shell)?;
     let exe = executable(shell.pid)?;
     let name = exe
@@ -132,14 +128,14 @@ fn interactive_shell_name(shell: &Process) -> Result<String> {
         .and_then(|s| s.to_str())
         .context("shell executable unavailable")?;
     ensure!(
-        matches!(name, "bash" | "dash" | "zsh" | "fish"),
-        "unsupported shell; only bash, dash, zsh and fish are encoded"
+        matches!(name, "bash" | "dash" | "zsh") || (fish && name == "fish"),
+        "unsupported shell; only bash, dash and zsh are encoded"
     );
     let arg0 = Path::new(argv[0].trim_start_matches('-'))
         .file_name()
         .and_then(|s| s.to_str());
     ensure!(
-        matches!(arg0, Some("bash" | "dash" | "sh" | "zsh" | "fish")),
+        matches!(arg0, Some("bash" | "dash" | "sh" | "zsh")) || (fish && arg0 == Some("fish")),
         "shell argv does not identify a supported shell"
     );
     ensure!(
@@ -170,7 +166,7 @@ pub fn startup_shell(info: &ProcessInfo, parent: u32) -> Result<Option<String>> 
     {
         return Ok(None);
     }
-    Ok(Some(interactive_shell_name(&shell)?))
+    Ok(Some(interactive_shell_name(&shell, true)?))
 }
 
 /// Linux's mark on a process cwd whose folder was removed.

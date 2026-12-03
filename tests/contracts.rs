@@ -1176,16 +1176,20 @@ fn startup_shell_requires_the_parent_shell_in_its_own_foreground_group() {
 struct IdleBash(std::process::Child);
 impl IdleBash {
     fn spawn() -> Self {
+        Self::spawn_shell("bash", "--norc").unwrap()
+    }
+    /// `shell` idle on its piped stdin, or `None` when it is not installed.
+    fn spawn_shell(shell: &str, arg: &str) -> Option<Self> {
         use std::os::unix::process::CommandExt;
-        let child = std::process::Command::new("bash")
-            .arg("--norc")
+        let child = std::process::Command::new(shell)
+            .arg(arg)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .process_group(0)
             .spawn()
-            .unwrap();
-        Self(child)
+            .ok()?;
+        Some(Self(child))
     }
     fn pid(&self) -> u32 {
         self.0.id()
@@ -1229,6 +1233,29 @@ fn startup_shell_accepts_only_an_idle_parent_shell() {
         shell.info(pid, &[]),
     ] {
         assert!(platform::startup_shell(&info, pid).unwrap().is_none());
+    }
+}
+
+#[test]
+fn only_the_startup_shell_path_accepts_fish() {
+    const UNSUPPORTED: &str = "unsupported shell; only bash, dash and zsh are encoded";
+    for (shell, arg) in [("fish", "--no-config"), ("ksh", "-s")] {
+        let Some(idle) = IdleBash::spawn_shell(shell, arg) else {
+            continue;
+        };
+        let pid = idle.pid();
+        // Let the shell exec and start reading its stdin.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let info = idle.info(pid, &[pid]);
+        // A manual restore types into bash, dash and zsh only, and says so.
+        let error = platform::idle_shell(&info).unwrap_err().to_string();
+        assert_eq!(error, UNSUPPORTED, "{shell}");
+        let startup = platform::startup_shell(&info, pid);
+        if shell == "fish" {
+            assert_eq!(startup.unwrap().as_deref(), Some("fish"));
+        } else {
+            assert_eq!(startup.unwrap_err().to_string(), UNSUPPORTED, "{shell}");
+        }
     }
 }
 
