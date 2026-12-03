@@ -975,7 +975,7 @@ fn protected_command(
 /// Splits a command line the way the shell would when it holds only plain
 /// words, single or double quotes and backslash escapes. Anything the shell
 /// would expand or treat as syntax yields None: the exact argv is unknown.
-fn shell_words(text: &str) -> Option<Vec<String>> {
+pub(crate) fn shell_words(text: &str) -> Option<Vec<String>> {
     let mut words = Vec::new();
     let mut word = String::new();
     let mut in_word = false;

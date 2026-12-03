@@ -25,6 +25,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 BINARY = Path(os.environ.get("REVIVE_BINARY", ROOT / "target/debug/herdr-revive"))
 BASH = shutil.which("bash")
+FISH = shutil.which("fish")
 PROMPT = b"FIXTURE_READY>"
 SPACE, TAB = "s1", "tb1"
 
@@ -158,13 +159,13 @@ class Shell:
         # pgrep -t takes the name without /dev/ on Linux (pts/N) and Darwin (ttysNNN).
         self.tty = os.ttyname(slave).removeprefix("/dev/")
         reader, writer = os.pipe()
-        argv = [BASH, "--rcfile", str(fixture.rc), "-i"]
+        argv = fixture.shell_argv()
         try:
             try:
                 self.proc = subprocess.Popen([sys.executable, "-I", "-c",
                     "import fcntl, os, termios; fcntl.ioctl(0, termios.TIOCSCTTY, 0)\n"
                     f"go = os.read({reader}, 1); os.close({reader})\n"
-                    f"os.execv({BASH!r}, {argv!r}) if go == b'g' else os._exit(1)"],
+                    f"os.execv({argv[0]!r}, {argv!r}) if go == b'g' else os._exit(1)"],
                     stdin=slave, stdout=slave, stderr=slave, start_new_session=True,
                     cwd=fixture.work, env=env, pass_fds=(reader,))
             finally:
@@ -345,8 +346,21 @@ def pgrep(option, value):
     return sorted(int(pid) for pid in result.stdout.split())
 
 
+# The rc lines the guide gives for fish, after a prompt the tests can wait
+# for and without the greeting.
+FISH_CONFIG = """function fish_prompt; printf 'FIXTURE_READY> '; end
+set -g fish_greeting
+if status is-interactive; and set -q HC_TERMINAL_ID
+    for f in (command -s herdr-revive) ~/.local/bin/herdr-revive ~/.cargo/bin/herdr-revive
+        if test -x $f; $f --host core init fish 2>/dev/null | source; break; end
+    end
+end
+"""
+
+
 class Fixture:
-    def __init__(self, auto_save=False, auto_restore=False):
+    def __init__(self, auto_save=False, auto_restore=False, shell="bash"):
+        self.shell = shell
         # Darwin's default TMPDIR can exceed the Unix socket path limit.
         self.temp = tempfile.TemporaryDirectory(prefix="herdr-revive-core-test-", dir="/tmp")
         self.root = Path(self.temp.name).resolve()
@@ -384,6 +398,15 @@ class Fixture:
             f"{key} = {json.dumps(value)}" for key, value in dict(
                 auto_save=auto_save, auto_restore=auto_restore, allowed_programs=["sleep"],
                 timeout_ms=2000, settle_ms=0, debounce_ms=0).items()) + "\n")
+        if self.shell == "fish":
+            # `install` sets up bash only; fish users add the guide's lines.
+            self.rc = self.config_home / "fish" / "config.fish"
+            self.rc.parent.mkdir()
+            self.rc.write_text(FISH_CONFIG)
+            # A fish whose cache has no generated completions starts making
+            # them in its own process group, where capture refuses the pane.
+            (self.root / "cache" / "fish" / "generated_completions").mkdir(parents=True)
+            return
         installed = subprocess.run([str(BINARY), "install", "--yes"], env=self.env(),
                                    capture_output=True, text=True, timeout=15)
         if installed.returncode or not installed.stdout.endswith("done\n"):
@@ -393,6 +416,11 @@ class Fixture:
         # PS1 goes first so the prompt is the fixture's only once the rc file,
         # including any relaunch it evaluates, has finished.
         self.rc.write_text("PS1='FIXTURE_READY> '\n" + self.rc.read_text())
+
+    def shell_argv(self):
+        if self.shell == "fish":
+            return [FISH, "-i"]
+        return [BASH, "--rcfile", str(self.rc), "-i"]
 
     def env(self, **extra):
         env = dict(
@@ -756,6 +784,66 @@ class CoreHost(unittest.TestCase):
         for address in ("t1", "t2"):
             self.assertIn(f"pane {SPACE}:p{address}: claude session not identified", result.stderr)
         self.assertEqual([p["command"] for p in fx.latest()["panes"]], [None, None])
+
+    @unittest.skipUnless(FISH, "fish is not installed")
+    def test_fish_hook_saves_at_command_start_and_prompt_return(self):
+        fx = self.fixture(auto_save=True, shell="fish")
+        sh = fx.start_shell()
+        sh.wait_output(PROMPT)
+        sh.type("functions -q __revive_preexec; and echo hoo''ked")
+        # fish starts command output with `\r`, after the line's `\r\n`.
+        sh.wait_output(b"\rhooked\r\n")
+        sh.type("sleep 2")
+        running = fx.wait_latest(self.command)
+        self.assertEqual(self.command(running), dict(kind="program", argv=["sleep", "2"]),
+                         fx.describe())
+        sh.wait_output(PROMPT, timeout=6)
+        fx.wait_latest(lambda s: self.command(s) is None)
+        count = len(fx.snapshots())
+        sh.type("echo hello")
+        sh.wait_output(b"\rhello\r\n")
+        sh.wait_output(PROMPT)
+        time.sleep(1.5)
+        self.assertEqual(len(fx.snapshots()), count, fx.describe())
+
+    @unittest.skipUnless(FISH, "fish is not installed")
+    def test_fish_init_relaunches_the_saved_command_as_its_own_foreground_job(self):
+        fx = self.fixture(auto_save=True, auto_restore=True, shell="fish")
+        first_save = self.save_running_sleep(fx)
+        # config.fish lines after the hook must apply to the relaunched
+        # program too.
+        fx.rc.write_text(fx.rc.read_text() + "set -gx REVIVE_AFTER 1\n")
+        second = fx.start_shell()
+        fx.wait_until(lambda: second.tpgid() != second.pid
+                      and second.foreground_jobs() == [["sleep", "600"]],
+                      what="relaunched sleep as its own foreground group")
+        environment = second.environment(second.tpgid())
+        self.assertEqual(environment.get("REVIVE_AFTER"), "1", fx.describe())
+        # fish hands the typed relaunch line, leading space included, to
+        # fish_preexec unchanged, so the hook takes the program's own words,
+        # bash-quoted as a save reads them, for the hint.
+        hints = fx.state / "herdr-revive" / "hints" / str(second.pid)
+        fx.wait_until(lambda: hints.read_text().split("\n", 1)[1] == "'sleep' '600'",
+                      what="the relaunch's hint in the hints file")
+        self.assertEqual(fx.core.sent, [], "init must emit the command, not type it")
+        boots = fx.boots()
+        self.assertEqual(len(boots), 1, fx.describe())
+        journal = json.loads(boots[0].read_text())
+        self.assertEqual([(e["pane_id"], e["outcome"]) for e in journal["entries"]],
+                         [(f"{SPACE}:pt1", "applied")], fx.describe())
+        hook_save = fx.wait_latest(lambda s: s["created_ms"] > first_save["created_ms"])
+        self.assertEqual(self.command(hook_save), dict(kind="program", argv=["sleep", "600"]),
+                         fx.describe())
+        second.interrupt()
+        second.wait_output(PROMPT)
+        fx.wait_latest(lambda s: self.command(s) is None)
+        # The typed relaunch starts with a space, which keeps it out of
+        # history.
+        second.type("echo typed; history save")
+        second.wait_output(PROMPT)
+        history = fx.root / "data" / "fish" / "fish_history"
+        fx.wait_until(lambda: "echo typed" in history.read_text(), what="history saved")
+        self.assertNotIn("command 'sleep'", history.read_text())
 
     def test_restore_types_through_terminal_send(self):
         fx = self.fixture(auto_save=True)

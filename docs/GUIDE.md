@@ -269,7 +269,7 @@ The same binary runs against the desktop app's terminals (herdr-core, `hc`)
 with `--host core`, or `HERDR_REVIVE_HOST=core` in its environment. Capture,
 policy, snapshots, the journal and recovery are the code the TUI plugin runs;
 only the host and the triggers differ. On the app a save happens when an
-allowlisted program starts or ends in a pane (a bash hook), and a relaunch
+allowlisted program starts or ends in a pane (a bash or [fish](#fish) hook), and a relaunch
 happens per pane, in the fresh shell core gives a lost pane, once its whole rc
 file has run and before its first prompt is drawn, as long as the rc file
 does not replace `PROMPT_COMMAND` below the herdr-revive line (see below).
@@ -284,7 +284,7 @@ command. An idle prompt or any program in the pane, a shell started from the
 prompt included, ends this for that pane at once, and so does a manual `save`
 for every pane.
 
-Setup (bash only):
+Setup (bash; for fish, see [Fish](#fish)):
 
 ```sh
 cargo install --locked --git https://github.com/cantona/herdr-revive
@@ -444,6 +444,44 @@ with `fg` or `%1` saves as a start does. A shell that reads its rc file
 again (`source ~/.bashrc`, `exec bash`) relaunches nothing: the saved program
 was running in this core run, so the user has stopped it since.
 
+### Fish
+
+`install` sets up bash only. In a fish pane, add these lines to
+`~/.config/fish/config.fish` instead. Like the bash line, they look for
+`herdr-revive` on `PATH`, then in `~/.local/bin` and `~/.cargo/bin`, and act
+only in an interactive shell core started. The fish hook has been tested
+with fish 4.2.1 on Linux and fish 4.9.3 on macOS.
+
+```fish
+if status is-interactive; and set -q HC_TERMINAL_ID
+    for f in (command -s herdr-revive) ~/.local/bin/herdr-revive ~/.cargo/bin/herdr-revive
+        if test -x $f; $f --host core init fish 2>/dev/null | source; break; end
+    end
+end
+```
+
+`init fish` prints the same hook and relaunch as `init bash`, with these
+differences:
+
+- The hook runs on fish's `fish_preexec` and `fish_postexec` events, so it
+  matches the whole command line as typed, split at `;`, `&` and `|`
+  (`cd x;ssh h` and `vim&` save, as with bash-preexec). A matching line
+  saves when it starts and once more after it ends, with the same shutdown
+  guard (exit status 129, 137 or 143). A line whose commands are all
+  builtins (`cd x`, `set x 1`) takes no start save, even with `"*"`; the
+  prompt after it still saves, as in bash. There is no limit per second, as
+  fish has no clock it can read without a fork.
+- A line gets a command hint only when it has no backslash and its first
+  word is not a function (an alias is a function). fish expands an
+  abbreviation before the hook sees the line, so the hint is what the
+  abbreviation stands for.
+- The relaunch is typed at the first prompt: fish draws the prompt, puts the
+  command on the command line and runs it, as if typed. A command run from
+  the prompt event itself would not get the terminal. Its leading space keeps
+  it out of history.
+- `status` and the dialog report only the bash rc line, and `uninstall`
+  leaves `config.fish` alone.
+
 The dialog mod shows what `herdr-revive --host core status` reports: the last
 snapshot, which panes the next core start would relaunch, any pending
 recovery, and whether the config and rc line are in place. Its buttons run
@@ -458,7 +496,8 @@ describes the dialog in full.
 `status`, `save`, `preview`, `restore [--rehydrate]`, `list`, `recovery`,
 `autosave` and `timer` work on the app; a manual `restore` types each command
 into its pane through core when the pane's shell is idle. `event` only saves.
-Not on the app: named spaces, `restore --recreate`, fish and zsh. The
+Not on the app: named spaces, `restore --recreate`, zsh, and a manual
+`restore` into a fish pane (fish gets the hook and the relaunch only). The
 optional periodic timer runs in a core terminal the app does not show, and
 stops without a final save, since a logout signals every terminal at once:
 `hc run --keep --bg --no-parent --name revive-timer -- herdr-revive --host core timer`.
