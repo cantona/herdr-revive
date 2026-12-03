@@ -516,7 +516,8 @@ pub fn fish_pattern(config: &Config) -> String {
 // the line (`cd x; ssh h`) do not stop the save.
 // A save starts through `sh -c 'set -m; ...'`: an external command started
 // from an event handler joins fish's own process group, and capture would
-// then find the pane's foreground group shared and refuse it.
+// then find the pane's foreground group shared and refuse it. That `sh`
+// writes nothing to the pane: dash's `set -m` complains without a terminal.
 // The prompt after a command killed by SIGHUP, SIGKILL or SIGTERM (status
 // 129, 137, 143) does not save: a shutdown kills every pane's program that
 // way, and saving then would record every pane idle.
@@ -526,7 +527,7 @@ set -q __revive_seq[1]; or set -g __revive_seq 0
 # REVIVE_COMMAND and REVIVE_SEQ record what the save was scheduled for; the
 # save itself takes the hint from the hints file.
 function __revive_save
-    REVIVE_SHELL_PID=$fish_pid REVIVE_COMMAND=$argv[2] REVIVE_SEQ=$argv[3] command sh -c 'set -m; d=$1; shift; (sleep "$d"; exec "$@") </dev/null >/dev/null 2>&1 &' sh $argv[1] $__revive_bin --host core@PATHS@ autosave --force
+    REVIVE_SHELL_PID=$fish_pid REVIVE_COMMAND=$argv[2] REVIVE_SEQ=$argv[3] command sh -c 'set -m; d=$1; shift; (sleep "$d"; exec "$@") </dev/null >/dev/null 2>&1 &' sh $argv[1] $__revive_bin --host core@PATHS@ autosave --force 2>/dev/null
 end
 # The file holds the command number, then the running command's hint if it
 # has one: a deferred save takes the hint from here, so a save that fires
@@ -2307,10 +2308,9 @@ sleep 1.8"#,
         let fish_bin = fish_path()?;
         let (dir, bin, log) = stub_logging("\"${REVIVE_SHELL_PID-unset} ${REVIVE_SEQ-unset} $*\"");
         let snippet = fish_snippet_with(&config(programs, false), &bin, HINTS, "");
-        let pid = fish(
+        let pid = fish_on_pty(
             &fish_bin,
             &format!("echo $fish_pid\n{snippet}\n{script}"),
-            &[],
             &[("REVIVE_STUB_LOG", log.to_str().unwrap())],
         );
         let lines = wait_lines(&log, count);
@@ -2377,10 +2377,9 @@ sleep 1"#,
             "\"$(ps -o pgid= -p $$ | tr -d ' ') $(ps -o pgid= -p $REVIVE_SHELL_PID | tr -d ' ')\"",
         );
         let snippet = fish_snippet_with(&config(&["ssh"], false), &bin, HINTS, "");
-        fish(
+        fish_on_pty(
             &fish_bin,
             &format!("{snippet}\nemit fish_preexec 'ssh host'\nsleep 1"),
-            &[],
             &[("REVIVE_STUB_LOG", log.to_str().unwrap())],
         );
         let lines = wait_lines(&log, 1);
@@ -2418,6 +2417,43 @@ sleep 1"#,
             .status()
             .unwrap();
         assert!(status.success());
+    }
+
+    /// `fish` for a script whose saves need a controlling terminal: `set -m`
+    /// in dash fails without one, and the save then stays in fish's group.
+    /// The script's stdout is returned; it must write nothing to stderr.
+    fn fish_on_pty(fish: &std::path::Path, script: &str, env: &[(&str, &str)]) -> String {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let (out, err) = (dir.path().join("out"), dir.path().join("err"));
+        fish_tty(
+            fish,
+            &format!(
+                "begin\n{script}\nend >{} 2>{}",
+                fish_quote(out.to_str().unwrap()),
+                fish_quote(err.to_str().unwrap())
+            ),
+            env,
+        );
+        let stderr = std::fs::read_to_string(&err).unwrap();
+        assert!(stderr.is_empty(), "{stderr}");
+        std::fs::read_to_string(&out).unwrap()
+    }
+
+    #[test]
+    fn a_fish_save_without_a_terminal_prints_nothing() {
+        // No controlling terminal: dash's `set -m` complains, which must not
+        // reach the pane. `fish` asserts that stderr stays empty.
+        let Some(fish_bin) = fish_path() else { return };
+        let (dir, bin, log) = stub();
+        let snippet = fish_snippet_with(&config(&["ssh"], false), &bin, HINTS, "");
+        fish(
+            &fish_bin,
+            &format!("{snippet}\nemit fish_preexec 'ssh host'\nsleep 1"),
+            &[],
+            &[("REVIVE_STUB_LOG", log.to_str().unwrap())],
+        );
+        assert_eq!(wait_lines(&log, 1).len(), 1);
+        drop(dir);
     }
 
     #[test]
@@ -2485,21 +2521,23 @@ sleep 1"#,
         let words = hint_words(&argv);
         let relaunch = fish_relaunch(&line, Some(&words));
         // `commandline` needs a reader: a stand-in records what it was given
-        // and runs the line's preexec as the reader would.
-        let out = fish(
+        // (in a file: an event handler writes to the terminal, not to the
+        // block's redirection) and keeps the line to run its preexec.
+        let calls = state.path().join("calls");
+        let out = fish_on_pty(
             &fish_bin,
             &format!(
-                "function commandline\n    printf '%s|' $argv; echo\n    contains -- -r $argv; and set -g typed $argv[-1]\nend\n{relaunch}{snippet}\nemit fish_prompt\nemit fish_prompt\nemit fish_preexec $typed\ncat {hints}/$fish_pid; echo\nset -q __revive_relaunch_line; or echo cleared\nsleep 1",
+                "function commandline\n    printf '%s|' $argv >>{calls}; echo >>{calls}\n    contains -- -r $argv; and set -g typed $argv[-1]\nend\n{relaunch}{snippet}\nemit fish_prompt\nemit fish_prompt\nemit fish_preexec $typed\ncat {hints}/$fish_pid; echo\nset -q __revive_relaunch_line; or echo cleared\nsleep 1",
+                calls = fish_quote(calls.to_str().unwrap()),
                 hints = hints.display()
             ),
-            &[],
             &[("REVIVE_STUB_LOG", log.to_str().unwrap())],
         );
         assert_eq!(
-            out,
-            format!("-r|--|{line}|\n-f|repaint|execute|\n1\n{words}\ncleared\n"),
-            "{out}"
+            std::fs::read_to_string(&calls).unwrap(),
+            format!("-r|--|{line}|\n-f|repaint|execute|\n")
         );
+        assert_eq!(out, format!("1\n{words}\ncleared\n"), "{out}");
         assert_eq!(wait_lines(&log, 1), vec![words]);
         drop(dir);
     }
