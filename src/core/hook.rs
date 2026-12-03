@@ -539,7 +539,9 @@ function __revive_retire
     return 0
 end
 function __revive_preexec --on-event fish_preexec
-    set -l line (string replace -ra -- '[\'"]' '' $argv[1] | string join ' ')
+    # Quotes go, and `;`, `&` and `|` part words as spaces do, so
+    # `cd x;ssh h` and `vim&` name their program as a word.
+    set -l line (string replace -ra -- '[\'"]' '' $argv[1] | string replace -ra -- '[;&|]' ' ' | string join ' ')
     set -l hint
     if set -q __revive_relaunch_line[1]; and test "$argv[1]" = "$__revive_relaunch_line"
         # The relaunched line is `cd ... && command ...`; its hint is the
@@ -2360,6 +2362,19 @@ sleep 1"#,
             };
             assert_eq!(lines.len(), 1, "{code}: {lines:?}");
         }
+    }
+
+    #[test]
+    fn a_fish_line_saves_for_a_program_after_a_separator_without_spaces() {
+        // Each line saves once at its start; `echo sshd` and `xssh` do not.
+        let Some((_, lines)) = fish_saves(
+            &["ssh", "vim"],
+            "emit fish_preexec 'cd x;ssh h'\nemit fish_preexec 'vim&'\nemit fish_preexec 'true&&ssh h'\nemit fish_preexec 'ls|ssh h'\nemit fish_preexec 'echo sshd;xssh'\nsleep 1",
+            4,
+        ) else {
+            return;
+        };
+        assert_eq!(lines.len(), 4, "{lines:?}");
     }
 
     #[test]
