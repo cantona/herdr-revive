@@ -571,9 +571,10 @@ function __revive_preexec --on-event fish_preexec
         # program holds the pane again, so it saves as a start does.
     else if string match -rq -- @PATTERN@ $line; and __revive_runs_program $parts
         # The line is passed as a hint only when it runs as typed on the
-        # terminal and its first word is no function (an alias or
-        # abbreviation is one). A line with a backslash is left out: the
-        # save reads hints with bash's quoting rules.
+        # terminal and its first word is no function (an alias is one; fish
+        # expands an abbreviation before this event, so the line holds what
+        # it stands for). A line with a backslash is left out: the save
+        # reads hints with bash's quoting rules.
         set -l word (string split -n -f1 ' ' -- $line)
         if not string match -rq -- '\\\\' $argv[1]
             and not functions -q -- "$word"

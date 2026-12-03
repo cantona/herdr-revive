@@ -446,10 +446,11 @@ was running in this core run, so the user has stopped it since.
 
 ### Fish
 
-`install` sets up bash only. In a fish pane (fish 3.2 or newer; tested with
-4.9), add these lines to `~/.config/fish/config.fish` instead. Like the bash
-line, they look for `herdr-revive` on `PATH`, then in `~/.local/bin` and
-`~/.cargo/bin`, and act only in an interactive shell core started:
+`install` sets up bash only. In a fish pane, add these lines to
+`~/.config/fish/config.fish` instead. Like the bash line, they look for
+`herdr-revive` on `PATH`, then in `~/.local/bin` and `~/.cargo/bin`, and act
+only in an interactive shell core started. The fish hook has been tested
+with fish 4.2.1 on Linux and fish 4.9.3 on macOS.
 
 ```fish
 if status is-interactive; and set -q HC_TERMINAL_ID
@@ -463,12 +464,16 @@ end
 differences:
 
 - The hook runs on fish's `fish_preexec` and `fish_postexec` events, so it
-  matches the whole command line as typed (`cd x; ssh h` saves, as with
-  bash-preexec), and it saves once per matching line, with no limit per
-  second. The prompt after the line saves once more, with the same shutdown
-  guard (exit status 129, 137 or 143).
+  matches the whole command line as typed, split at `;`, `&` and `|`
+  (`cd x;ssh h` and `vim&` save, as with bash-preexec). A matching line
+  saves when it starts and once more after it ends, with the same shutdown
+  guard (exit status 129, 137 or 143). A line whose commands are all
+  builtins (`cd x`, `set x 1`) saves nothing, even with `"*"`. There is no
+  limit per second, as fish has no clock it can read without a fork.
 - A line gets a command hint only when it has no backslash and its first
-  word is not a function (fish's aliases and abbreviations are functions).
+  word is not a function (an alias is a function). fish expands an
+  abbreviation before the hook sees the line, so the hint is what the
+  abbreviation stands for.
 - The relaunch is typed at the first prompt: fish draws the prompt, puts the
   command on the command line and runs it, as if typed. A command run from
   the prompt event itself would not get the terminal. Its leading space keeps
