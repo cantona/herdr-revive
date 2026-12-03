@@ -9,8 +9,8 @@ prereleases; 0.3.1 is the first full release.
 - On the desktop app, fish panes get the hook and the relaunch:
   `herdr-revive --host core init fish | source` in `config.fish` (tested
   with fish 4.2.1 on Linux and 4.9.3 on macOS). `install` still sets up bash
-  only, so fish users add the lines from the guide by hand. A manual `restore` still types only into bash,
-  dash and zsh panes.
+  only, so fish users add the lines from the guide by hand. A manual
+  `restore` still types only into bash, dash and zsh panes.
 
 ## [0.3.1] - 2026-11-17
 
